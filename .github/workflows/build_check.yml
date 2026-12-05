@@ -1,45 +1,147 @@
-name: check build error
+name: Build and Release
 
-on: 
+on:
   push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release 版本号（如 v1.0.0；留空则仅构建，不发布 Release）'
+        required: false
+        type: string
 
-env:
-  # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
-  BUILD_TYPE: Release
+permissions:
+  contents: write
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+  build-desktop:
+    name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: SoFixer-linux-x86_64
+            archive_ext: tar.gz
+          - os: macos-latest
+            artifact_name: SoFixer-macos-universal
+            archive_ext: tar.gz
+          - os: windows-latest
+            artifact_name: SoFixer-windows-x86_64
+            archive_ext: zip
 
     steps:
-    - uses: actions/checkout@v2
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: build32 environment create
-      run: cmake -E make_directory ${{github.workspace}}/build32
+      - name: Setup MSYS2 (Windows MinGW)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
 
-    - name: build32 Configure CMake
-      shell: bash
-      working-directory: ${{github.workspace}}/build32
-      run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DSO_64=OFF -G "CodeBlocks - Unix Makefiles"
+      - name: Build 32-bit & 64-bit (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            EXTRA_FLAGS="-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          fi
 
-    - name: build32 build
-      working-directory: ${{github.workspace}}/build32
-      shell: bash
-      run: cmake --build . --config $BUILD_TYPE
+          cmake -B build32 -DCMAKE_BUILD_TYPE=Release -DSO_64=OFF $EXTRA_FLAGS
+          cmake --build build32 --parallel
 
-    - name: build64 environment create
-      run: cmake -E make_directory ${{github.workspace}}/build64
+          cmake -B build64 -DCMAKE_BUILD_TYPE=Release -DSO_64=ON $EXTRA_FLAGS
+          cmake --build build64 --parallel
 
-    - name: build64 Configure CMake
-      shell: bash
-      working-directory: ${{github.workspace}}/build64
-      run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DSO_64=ON -G "CodeBlocks - Unix Makefiles"
+          mkdir -p dist
+          cp build32/SoFixer32 build64/SoFixer64 dist/
+          tar -czvf "${{ matrix.artifact_name }}.tar.gz" -C dist .
 
-    - name: build64 build
-      working-directory: ${{github.workspace}}/build64
-      shell: bash
-      run: cmake --build . --config $BUILD_TYPE
+      - name: Build 32-bit & 64-bit (Windows MinGW)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          cmake -G Ninja -B build32 -DCMAKE_BUILD_TYPE=Release -DSO_64=OFF
+          cmake --build build32 --parallel
 
+          cmake -G Ninja -B build64 -DCMAKE_BUILD_TYPE=Release -DSO_64=ON
+          cmake --build build64 --parallel
+
+          mkdir -p dist
+          cp build32/SoFixer32.exe build64/SoFixer64.exe dist/
+          7z a -tzip "${{ matrix.artifact_name }}.zip" ./dist/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+
+  build-android:
+    name: Build (Android NDK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Android armeabi-v7a & arm64-v8a
+        run: |
+          NDK_TOOLCHAIN="${ANDROID_NDK_LATEST_HOME}/build/cmake/android.toolchain.cmake"
+
+          cmake -B build-arm32 \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-21 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSO_64=OFF
+          cmake --build build-arm32 --parallel
+
+          cmake -B build-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-21 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSO_64=ON
+          cmake --build build-arm64 --parallel
+
+          mkdir -p dist
+          cp build-arm32/SoFixer32 build-arm64/SoFixer64 dist/
+          tar -czvf SoFixer-android.tar.gz -C dist .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoFixer-android
+          path: SoFixer-android.tar.gz
+
+  release:
+    name: Create GitHub Release
+    needs: [build-desktop, build-android]
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum * > checksums.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: release-assets/*
