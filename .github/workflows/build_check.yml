@@ -28,9 +28,6 @@ jobs:
           - os: macos-latest
             artifact_name: SoFixer-macos-universal
             archive_ext: tar.gz
-          - os: windows-latest
-            artifact_name: SoFixer-windows-x86_64
-            archive_ext: zip
 
     steps:
       - name: Checkout repository
@@ -64,20 +61,6 @@ jobs:
           mkdir -p dist
           cp build32/SoFixer32 build64/SoFixer64 dist/
           tar -czvf "${{ matrix.artifact_name }}.tar.gz" -C dist .
-
-      - name: Build 32-bit & 64-bit (Windows MinGW)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          cmake -G Ninja -B build32 -DCMAKE_BUILD_TYPE=Release -DSO_64=OFF
-          cmake --build build32 --parallel
-
-          cmake -G Ninja -B build64 -DCMAKE_BUILD_TYPE=Release -DSO_64=ON
-          cmake --build build64 --parallel
-
-          mkdir -p dist
-          cp build32/SoFixer32.exe build64/SoFixer64.exe dist/
-          7z a -tzip "${{ matrix.artifact_name }}.zip" ./dist/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
